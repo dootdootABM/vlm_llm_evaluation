@@ -8,8 +8,7 @@ import ast
 import requests
 import pandas as pd
 import numpy as np
-import matplotlib.pyplot as plt
-from io import BytesIO
+from datetime import datetime
 
 class OfflineEvaluator:
     def __init__(self, csv_path, video_dir, output_dir, max_feedback_loops=2):
@@ -20,15 +19,16 @@ class OfflineEvaluator:
         
         self.ollama_url = "http://localhost:11434/api/generate"
         self.llm_model = "llama3.1:8b"
-        self.vlm_model = "qwen2.5-vl:3b"
+        self.vlm_model = "qwen2.5vl:3b"
         
         self.history_context = "No history established yet."
         self.ten_min_buffer = []
         
         os.makedirs(self.output_dir, exist_ok=True)
         
+        # Updated VLM Prompt for exactly 60 frames ONLY
         self.system_prompt_vlm = """SYSTEM: You are Qwen2.5-VL for automated driver behavior evaluation.
-You will receive 8 consecutive frames from a driver's face, FOLLOWED BY 3 graphs representing eye activity, mouth activity, and BPM over a 60-second window.
+You will receive 60 frames sampled evenly from a 60-second video of a driver's face (1 frame per second).
 Produce JSON-only output following exactly this schema:
 {
   "clip_id": "string",
@@ -38,7 +38,7 @@ Produce JSON-only output following exactly this schema:
     "eyes_closed": {"detected": false, "confidence": 0.0}
   },
   "occlusion": {"face_occluded": true/false, "reason": "mask/hand/sunglasses/other/null"},
-  "notes": "Short explanation of findings based on the visual and graph data."
+  "notes": "Detailed explanation of findings based purely on the visual timeline."
 }"""
 
     def _query_ollama(self, model, prompt, system="", images=None):
@@ -54,37 +54,15 @@ Produce JSON-only output following exactly this schema:
             payload["images"] = images
             
         try:
-            response = requests.post(self.ollama_url, json=payload, timeout=300)
+            response = requests.post(self.ollama_url, json=payload, timeout=600)
             response.raise_for_status()
             return json.loads(response.json()["response"])
         except Exception as e:
             print(f"[!] Error querying {model}: {e}")
             return {"error": str(e)}
 
-    def create_graph_b64(self, data, title, ylabel, save_path=None):
-        """Generates a base64 PNG plot. Accepts lists (lines) or scalars (bars)."""
-        plt.figure(figsize=(4, 3))
-        
-        if isinstance(data, list):
-            plt.plot(data, color='blue', linewidth=2, marker='o')
-        else:
-            plt.bar(["Window Avg"], [data], color='blue')
-            
-        plt.title(title)
-        plt.ylabel(ylabel)
-        plt.tight_layout()
-        
-        if save_path:
-            plt.savefig(save_path, format='png')
-            
-        buf = BytesIO()
-        plt.savefig(buf, format='png')
-        buf.seek(0)
-        b64_str = base64.b64encode(buf.read()).decode('utf-8')
-        plt.close()
-        return b64_str
-
-    def extract_video_frames(self, video_path, num_frames=8, save_dir=None):
+    def extract_video_frames(self, video_path, num_frames=60, save_dir=None):
+        """Extracts evenly spaced frames across the whole video. Downscales to prevent OOM."""
         if not os.path.exists(video_path):
             print(f"  [!] Warning: Could not find video {video_path}")
             return []
@@ -97,16 +75,24 @@ Produce JSON-only output following exactly this schema:
         if total_frames == 0:
             return []
             
-        # Evenly space out the 8 frames across the 60s video
-        indices = np.linspace(0, total_frames - 1, num_frames, dtype=int)
+        actual_frames = min(num_frames, total_frames)
+        indices = np.linspace(0, total_frames - 1, actual_frames, dtype=int)
         frames_b64 = []
         
         for i, frame_idx in enumerate(indices):
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if ret:
+                # Rescale frame to max 512px to prevent payload/VRAM overload
+                h, w = frame.shape[:2]
+                max_dim = 512
+                if max(h, w) > max_dim:
+                    scale = max_dim / max(h, w)
+                    frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
                 if save_dir:
-                    cv2.imwrite(os.path.join(save_dir, f"frame_{i}.jpg"), frame)
+                    cv2.imwrite(os.path.join(save_dir, f"frame_{i:02d}.jpg"), frame)
+                
                 _, buffer = cv2.imencode('.jpg', frame)
                 frames_b64.append(base64.b64encode(buffer).decode('utf-8'))
                 
@@ -135,8 +121,6 @@ Produce JSON-only output following exactly this schema:
 
     def run_evaluation(self):
         df = pd.read_csv(self.csv_path)
-        
-        # Keep track of rolling windows processed
         window_count = 0
         
         for index, row in df.iterrows():
@@ -146,7 +130,6 @@ Produce JSON-only output following exactly this schema:
             win_dir = os.path.join(self.output_dir, f"window_{window_id}")
             os.makedirs(win_dir, exist_ok=True)
             
-            # Format row data into clean JSON, omitting NaNs
             metrics = {
                 "BlinkRate": row['metric_BlinkRate'],
                 "PERCLOS": row['metric_PERCLOS'],
@@ -162,7 +145,6 @@ Produce JSON-only output following exactly this schema:
             if not pd.isna(row.get('HRV_LFHF')):
                 metrics["HRV_LFHF"] = row['HRV_LFHF']
                 
-            # Safely parse the stringified lists back into Python lists
             bpm_array = ast.literal_eval(row['metric_BPM']) if isinstance(row['metric_BPM'], str) else row['metric_BPM']
             metrics["BPM_Array"] = bpm_array
 
@@ -195,11 +177,9 @@ Produce JSON-only output following exactly this schema:
                     "current_state": "alert/drowsy/ambiguous"
                 }}
                 """
-
                 
                 llm_result = self._query_ollama(self.llm_model, llm_prompt)
                 
-                # Save the LLM's thought process
                 with open(os.path.join(win_dir, f"llm_eval_iter_{iteration}.json"), "w") as f:
                     json.dump(llm_result, f, indent=4)
                 
@@ -207,26 +187,21 @@ Produce JSON-only output following exactly this schema:
                 print(f"  > State: {llm_result.get('current_state')}, Trigger VLM: {trigger}")
                 
                 if trigger:
-                    print(f"  > VLM Triggered! Extracting video frames and graphing data...")
+                    print(f"  > VLM Triggered! Extracting 60 video frames...")
                     vlm_dir = os.path.join(win_dir, f"vlm_iter_{iteration}")
                     os.makedirs(vlm_dir, exist_ok=True)
                     
-                    # 1. Grab Camera Frames
                     vid_path = os.path.join(self.video_dir, row['video'])
-                    frames_b64 = self.extract_video_frames(vid_path, num_frames=8, save_dir=vlm_dir)
-                    
-                    # 2. Grab Graph plots (Passing list for BPM, passing scalars for Eye/Mouth since we lack 30fps arrays)
-                    bpm_b64 = self.create_graph_b64(bpm_array, "Heart Rate (60s)", "BPM", os.path.join(vlm_dir, "graph_BPM.png"))
-                    eye_b64 = self.create_graph_b64(row['metric_PERCLOS'], "Eye PERCLOS (60s)", "Score", os.path.join(vlm_dir, "graph_EYE.png"))
-                    yawn_b64 = self.create_graph_b64(row['metric_YawnRate'], "Yawn Rate (60s)", "Rate", os.path.join(vlm_dir, "graph_MOUTH.png"))
+                    frames_b64 = self.extract_video_frames(vid_path, num_frames=60, save_dir=vlm_dir)
                     
                     if not frames_b64:
                         print("  [!] Could not extract frames. Feeding back VLM error to LLM.")
                         vlm_context = {"error": "Video file not found or empty. Make decision on metrics alone."}
                         continue
                     
-                    all_images = frames_b64 + [eye_b64, yawn_b64, bpm_b64]
-                    vlm_prompt = f"Analyze these 8 sequential frames and 3 metric graphs. Explain why metrics look anomalous or if the driver is drowsy. Clip id: {window_id}"
+                    # Passing ONLY the frames to the VLM
+                    all_images = frames_b64 
+                    vlm_prompt = f"Analyze these {len(frames_b64)} evenly sampled frames (1 FPS) spanning the 60s window. Explain if the driver is drowsy based strictly on the visual data. Clip id: {window_id}"
                     
                     vlm_context = self._query_ollama(self.vlm_model, vlm_prompt, self.system_prompt_vlm, all_images)
                     
@@ -235,24 +210,21 @@ Produce JSON-only output following exactly this schema:
                         
                     print(f"  > VLM Context received. Feeding back to LLM...")
                 else:
-                    # Break loop if LLM is confident and doesn't want to trigger VLM
                     break
             
-            # Save the final resolved decision to the 10-minute buffer
             self.ten_min_buffer.append({
                 "window_id": window_id,
                 "metrics": metrics,
                 "final_decision": llm_result
             })
             
-            # 10 minute history update (10 windows of 60 seconds = 10m)
             if window_count % 10 == 0:
                 print("  > 10-Minute mark reached. Condensing History Context...")
                 self.update_history_context(window_id)
 
 if __name__ == "__main__":
     CSV_FILE = "./test_driver.csv"
-    VIDEO_DIRECTORY = "./test_driver_videos/"  # Folder containing window_8.mp4, window_9.mp4, etc.
+    VIDEO_DIRECTORY = "./test_driver_videos/"  
     OUTPUT_DIRECTORY = "./evaluation_outputs"
     
     os.makedirs(VIDEO_DIRECTORY, exist_ok=True)
@@ -264,7 +236,7 @@ if __name__ == "__main__":
             csv_path=CSV_FILE,
             video_dir=VIDEO_DIRECTORY,
             output_dir=OUTPUT_DIRECTORY,
-            max_feedback_loops=2  # Allows LLM -> VLM -> LLM -> VLM -> Final Decision
+            max_feedback_loops=2 
         )
         evaluator.run_evaluation()
         print("\nEvaluation Complete. Check the 'evaluation_outputs' folder for full artifact history.")
